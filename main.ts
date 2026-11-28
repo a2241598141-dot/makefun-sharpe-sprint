@@ -52,46 +52,46 @@ const CURVE_FEE = 0.0125;
 /** Entry window, in slots. */
 const WINDOW = 40;
 /** Slots since CreateEvent before an entry is allowed. */
-const MIN_AGE = 300;
+const MIN_AGE = 400;
 /** Net buy SOL (buys minus sells) over the window needed to enter. */
-const MIN_NET_SOL = 0.5;
+const MIN_NET_SOL = 1;
 /** Buy trades in the window needed to enter. */
-const MIN_BUYS = 3;
+const MIN_BUYS = 4;
 /** Distinct buying wallets in the window needed to enter. */
-const MIN_BUYERS = 4;
+const MIN_BUYERS = 6;
 /** Price rise over the window, minus 1: at least this, at most MAX_PRICE_UP. */
-const MIN_PRICE_UP = 0.04;
-const MAX_PRICE_UP = 1.2;
-/** Newer-half net inflow must be at least this multiple of the older half's. */
-const ACCEL = 1;
+const MIN_PRICE_UP = 0.06;
+const MAX_PRICE_UP = 0.8;
+/** Newer-half net inflow must be at least this share of the window's net. */
+const ACCEL = 0.6;
 /** Price now must be at least this share of the window high. */
-const NEAR_HIGH = 0.9;
+const NEAR_HIGH = 0.95;
 /** Largest single buyer's share of the window's buy SOL. */
 const MAX_BUYER_SHARE = 0.6;
 /** Curve real SOL bounds at entry (the 1% order cap follows from these). */
-const MIN_RQ_SOL = 5;
-const MAX_RQ_SOL = 80;
+const MIN_RQ_SOL = 8;
+const MAX_RQ_SOL = 70;
 /** First buy, add-on buy, and total stake per coin, in SOL. */
-const INITIAL_SOL = 0.05;
-const ADD_SOL = 0.1;
-const STAKE_SOL = 0.5;
+const INITIAL_SOL = 0.03;
+const ADD_SOL = 0.05;
+const STAKE_SOL = 0.3;
 /** Smallest buy worth sending, in SOL. */
 const MIN_BUY_SOL = 0.01;
 /** Slippage: buys tight (a missed fill beats a bad fill), sells wide open. */
 const BUY_SLIPPAGE_BPS = 500;
 const SELL_SLIPPAGE_BPS = 10_000;
 /** Exits, as fractions of cost / peak value. */
-const STOP_LOSS = 0.15;
-const TRAIL = 0.12;
-const TRAIL_ARM = 0.08;
-const TAKE_PROFIT = 0.4;
+const STOP_LOSS = 0.1;
+const TRAIL = 0.08;
+const TRAIL_ARM = 0.05;
+const TAKE_PROFIT = 0.15;
 /** Exit after this many slots held. */
-const MAX_HOLD = 1500;
+const MAX_HOLD = 900;
 /** Exit on any single recorded sell of at least this many SOL. */
-const BIG_SELL_SOL = 2;
+const BIG_SELL_SOL = 1.5;
 /** Exit when net SOL over the fade window falls below minus this. */
 const FADE_WINDOW = 15;
-const FADE_NET_SOL = 0.5;
+const FADE_NET_SOL = 0.3;
 /** Slots to wait after an exit before the same curve may be bought again. */
 const COOLDOWN = 150;
 /** Most entries per curve over the run. */
@@ -212,10 +212,17 @@ await runBot({
     const txFee = Number(state.txFeeLamports());
 
     // Fold this batch's fills in first: round trips, probe progress, exits.
+    // A position is only tracked once its first buy has actually filled: a
+    // buy that is rejected or fails must not block the curve from re-entry.
     for (const f of batch.fills) {
       if (f.status !== 'filled' || f.client_id.startsWith('_')) continue;
       fills += 1;
-      if (f.side === 'buy') boughtCoins.add(f.mint);
+      if (f.side === 'buy') {
+        boughtCoins.add(f.mint);
+        if (!held.has(f.mint) && !probes.has(f.mint)) {
+          held.set(f.mint, { opened: slot, peakValue: 0, lastBuyPrice: priceOf(state, f.mint), exiting: false });
+        }
+      }
       if (f.side === 'sell') {
         soldCoins.add(f.mint);
         const h = held.get(f.mint);
@@ -352,7 +359,7 @@ await runBot({
         priceUp <= MAX_PRICE_UP &&
         stats.high > 0 &&
         price >= stats.high * NEAR_HIGH &&
-        stats.midNet >= stats.net / 2 &&
+        stats.midNet >= stats.net * ACCEL &&
         stats.topShare <= MAX_BUYER_SHARE;
 
       if (pos !== undefined && h !== undefined && !h.exiting) {
@@ -379,8 +386,14 @@ await runBot({
       }
 
       // Fresh entry: one small buy, once per curve per signal, while a
-      // position slot and cash are free.
+      // position slot and cash are free. A buy already in flight for this
+      // mint blocks a second one (its position is not in the account yet).
       if (pos !== undefined || held.has(mint)) continue;
+      let buyPending = false;
+      for (const po of state.pending.values()) {
+        if (po.order.mint === mint && po.order.side === 'buy') buyPending = true;
+      }
+      if (buyPending) continue;
       if (probes.has(mint)) continue;
       if (!signal) continue;
       if (mainSlots <= 0) continue;
@@ -393,7 +406,6 @@ await runBot({
         free -= amount + state.txFeeLamports();
         mainSlots -= 1;
         t.entries += 1;
-        held.set(mint, { opened: slot, peakValue: 0, lastBuyPrice: price, exiting: false });
       }
     }
 
