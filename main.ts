@@ -6,20 +6,17 @@
 // with a `reply` listing its orders for that batch (at most
 // hello.caps.max_orders_per_batch of them), each order echoing the batch's seq.
 //
-// Strategy in one paragraph: buy only curves that are already moving with the
-// crowd, size small, add only into strength, and cut every loser fast. A curve
-// becomes a candidate when it is mature (a few hundred slots old, so bundled
-// launches that get dumped in their first seconds are skipped) and its recent
-// tape shows real buy pressure: net SOL flowing in, several distinct buyers,
-// the price up a little but not parabolic, sitting near its window high, and
-// the inflow accelerating into the newer half of the window. The first buy is
-// small; later buys pyramid only while the price is at or above the last buy
-// and the position is not underwater, up to a fixed stake per coin. Every
-// position exits whole on the first of a stop loss, a trailing stop once it
-// has been up, a take-profit that locks a steady gain, a big single sell on
-// the tape, fading inflow, or a time limit. Ranking is by hourly Sharpe ratio,
-// so the bot prefers many small, steady, quickly-realised wins over holding
-// out for one moonshot — and it never holds more than the cap allows.
+// Strategy in one paragraph: buy the dip, not the top. A curve becomes a
+// candidate when it has run up and then pulled back 8–30% from its recent
+// high while buyers are still stepping in (the latest trade is a buy, several
+// of the last few trades are buys, and the very recent net flow is not
+// deeply negative). The first buy is small; later buys add only while the
+// price holds near the last buy, up to a fixed stake per coin. Every position
+// exits whole on the first of a stop loss, a trailing stop once it has been
+// up, a take-profit that locks a steady gain, a big single sell on the tape,
+// fading inflow, or a time limit. Ranking is by hourly Sharpe ratio, so the
+// bot prefers many small, steady, quickly-realised wins over holding out for
+// one moonshot — and it never holds more than the cap allows.
 //
 // Guardrails: at most hello.caps.max_open_positions open at once, every round
 // trip is at least 0.01 SOL, and a pacing probe keeps the run above the
@@ -49,32 +46,28 @@ import {
 const LAMPORT = 1 / 1e9;
 /** Curve fees charged on a trade (protocol 95 bps + creator 30 bps). */
 const CURVE_FEE = 0.0125;
-/** Entry window, in slots. */
-const WINDOW = 40;
+/** Entry window, in slots (lookback for the recent high). */
+const WINDOW = 60;
 /** Slots since CreateEvent before an entry is allowed. */
-const MIN_AGE = 400;
-/** Net buy SOL (buys minus sells) over the window needed to enter. */
-const MIN_NET_SOL = 1;
-/** Buy trades in the window needed to enter. */
-const MIN_BUYS = 4;
-/** Distinct buying wallets in the window needed to enter. */
-const MIN_BUYERS = 6;
-/** Price rise over the window, minus 1: at least this, at most MAX_PRICE_UP. */
-const MIN_PRICE_UP = 0.06;
-const MAX_PRICE_UP = 0.8;
-/** Newer-half net inflow must be at least this share of the window's net. */
-const ACCEL = 0.6;
-/** Price now must be at least this share of the window high. */
-const NEAR_HIGH = 0.95;
-/** Largest single buyer's share of the window's buy SOL. */
-const MAX_BUYER_SHARE = 0.6;
+const MIN_AGE = 300;
+/** Drawdown from the recent high needed to enter: at least this... */
+const DD_MIN = 0.08;
+/** ...and not further than this (a collapse, not a dip). */
+const DD_MAX = 0.3;
+/** Of the last FLOW_TRADES trades at least MIN_FLOW_BUYS must be buys... */
+const FLOW_TRADES = 10;
+const MIN_FLOW_BUYS = 3;
+/** ...and the most recent trade must be a buy (the dip is being bought). */
+const LAST_MUST_BE_BUY = true;
+/** Net SOL over the last FADE_WINDOW slots must be at least this. */
+const MIN_RECENT_NET_SOL = -0.2;
 /** Curve real SOL bounds at entry (the 1% order cap follows from these). */
 const MIN_RQ_SOL = 8;
 const MAX_RQ_SOL = 70;
 /** First buy, add-on buy, and total stake per coin, in SOL. */
 const INITIAL_SOL = 0.03;
-const ADD_SOL = 0.05;
-const STAKE_SOL = 0.3;
+const ADD_SOL = 0.03;
+const STAKE_SOL = 0.15;
 /** Smallest buy worth sending, in SOL. */
 const MIN_BUY_SOL = 0.01;
 /** Slippage: buys tight (a missed fill beats a bad fill), sells wide open. */
@@ -84,9 +77,9 @@ const SELL_SLIPPAGE_BPS = 10_000;
 const STOP_LOSS = 0.1;
 const TRAIL = 0.08;
 const TRAIL_ARM = 0.05;
-const TAKE_PROFIT = 0.15;
+const TAKE_PROFIT = 0.12;
 /** Exit after this many slots held. */
-const MAX_HOLD = 900;
+const MAX_HOLD = 600;
 /** Exit on any single recorded sell of at least this many SOL. */
 const BIG_SELL_SOL = 1.5;
 /** Exit when net SOL over the fade window falls below minus this. */
@@ -173,34 +166,30 @@ function tapeFor(mint: Pubkey): Tape {
   return t;
 }
 
-/** Net SOL and tape stats over the last `w` slots ending at `slot`. */
-function windowStats(t: Tape, slot: number, w: number) {
+/** Net SOL (buys minus sells) over the last `w` slots ending at `slot`. */
+function windowNet(t: Tape, slot: number, w: number): number {
   const from = slot - w;
   let net = 0;
-  let buySol = 0;
-  let buys = 0;
-  let firstPrice = 0;
-  let high = 0;
-  let midNet = 0;
-  const buyers = new Map<string, number>();
   for (const tr of t.trades) {
     if (tr.slot <= from) continue;
-    if (firstPrice === 0) firstPrice = tr.price;
-    if (tr.price > high) high = tr.price;
-    if (tr.buy) {
-      net += tr.sol;
-      buySol += tr.sol;
-      buys += 1;
-      buyers.set(tr.user, (buyers.get(tr.user) ?? 0) + tr.sol);
-      if (tr.slot > slot - w / 2) midNet += tr.sol;
-    } else {
-      net -= tr.sol;
-      if (tr.slot > slot - w / 2) midNet -= tr.sol;
-    }
+    net += tr.buy ? tr.sol : -tr.sol;
   }
-  let topShare = 0;
-  for (const s of buyers.values()) if (buySol > 0 && s / buySol > topShare) topShare = s / buySol;
-  return { net, buySol, buys, buyers: buyers.size, firstPrice, high, topShare, midNet };
+  return net;
+}
+
+/** Dip stats over the entry window: recent high, and buys among the last trades. */
+function dipStats(t: Tape, slot: number, w: number) {
+  const from = slot - w;
+  let high = 0;
+  for (const tr of t.trades) {
+    if (tr.slot <= from) continue;
+    if (tr.price > high) high = tr.price;
+  }
+  const recent = t.trades.filter((tr) => tr.slot > from).slice(-FLOW_TRADES);
+  let buys = 0;
+  for (const tr of recent) if (tr.buy) buys += 1;
+  const lastBuy = recent.length > 0 && recent[recent.length - 1].buy;
+  return { high, buys, lastBuy };
 }
 
 await runBot({
@@ -297,8 +286,7 @@ await runBot({
             }
           }
           if (!exit) {
-            const fade = windowStats(t, slot, FADE_WINDOW);
-            if (fade.net < -FADE_NET_SOL) exit = true;
+            if (windowNet(t, slot, FADE_WINDOW) < -FADE_NET_SOL) exit = true;
           }
         }
       }
@@ -349,18 +337,18 @@ await runBot({
 
       const pos = state.positions.get(mint);
       const h = held.get(mint);
-      const stats = windowStats(t, slot, WINDOW);
-      const priceUp = stats.firstPrice > 0 ? price / stats.firstPrice - 1 : 0;
+      // Dip signal: price pulled back from its recent high, but buyers are
+      // stepping back in on the latest trades and the very recent flow is
+      // not deeply negative. A collapse past DD_MAX is not a dip.
+      const dip = dipStats(t, slot, WINDOW);
+      const drawdown = dip.high > 0 ? 1 - price / dip.high : 0;
       const signal =
-        stats.net >= MIN_NET_SOL &&
-        stats.buys >= MIN_BUYS &&
-        stats.buyers >= MIN_BUYERS &&
-        priceUp >= MIN_PRICE_UP &&
-        priceUp <= MAX_PRICE_UP &&
-        stats.high > 0 &&
-        price >= stats.high * NEAR_HIGH &&
-        stats.midNet >= stats.net * ACCEL &&
-        stats.topShare <= MAX_BUYER_SHARE;
+        dip.high > 0 &&
+        drawdown >= DD_MIN &&
+        drawdown <= DD_MAX &&
+        dip.buys >= MIN_FLOW_BUYS &&
+        (!LAST_MUST_BE_BUY || dip.lastBuy) &&
+        windowNet(t, slot, FADE_WINDOW) >= MIN_RECENT_NET_SOL;
 
       if (pos !== undefined && h !== undefined && !h.exiting) {
         // Pyramid: add only into strength, while the signal still holds and
